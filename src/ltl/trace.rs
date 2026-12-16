@@ -44,6 +44,19 @@ impl Operators {
         }
     }
 
+    /// Operators for an instance: strong next is dropped when all traces are
+    /// infinite (lassos), since strong and weak next coincide there.
+    fn for_traces(traces: &[Trace]) -> Self {
+        let mut ops = Self::all();
+        let all_lassos = traces
+            .iter()
+            .all(|t| t.atomic_propositions.iter().all(|cs| cs.is_lasso()));
+        if all_lassos {
+            ops.unary.retain(|op| *op != LtlUnaryOp::StrongNext);
+        }
+        ops
+    }
+
     pub fn len(&self) -> usize {
         self.unary.len() + self.binary.len()
     }
@@ -86,7 +99,7 @@ pub fn parse_traces(buf: &str) -> Instance {
         .collect();
 
     // Operators filtering is not implemented in current input format.
-    let operators = Operators::all();
+    let operators = Operators::for_traces(&traces);
 
     let formula = parsed_input
         .smallest_known_formula
@@ -103,31 +116,57 @@ pub fn parse_traces(buf: &str) -> Instance {
     }
 }
 
+/// A trace in the input file: either a finite trace, given as a map from
+/// atomic propositions to their values, or a lasso-shaped infinite trace
+/// `prefix · cycle^ω`, given by two such maps.
 #[derive(Debug, Clone, Deserialize)]
-pub struct ParsedTrace {
-    #[serde(flatten)]
-    atomic_propositions: HashMap<String, Vec<usize>>,
+#[serde(untagged)]
+pub enum ParsedTrace {
+    Lasso {
+        prefix: HashMap<String, Vec<usize>>,
+        cycle: HashMap<String, Vec<usize>>,
+    },
+    Finite(HashMap<String, Vec<usize>>),
 }
 
-/// Converts a vector of 0/1 ints to a CharSeq.
+fn to_bool(x: &usize) -> bool {
+    match *x {
+        0 => false,
+        1 => true,
+        _ => panic!("Unexpected literal in traces definition"),
+    }
+}
+
+/// Converts a vector of 0/1 ints to a CharSeq (finite trace).
 fn vec_to_cs(v: &Vec<usize>) -> CharSeq {
-    v.iter()
-        .map(|x| match *x {
-            0 => false,
-            1 => true,
-            _ => panic!("Unexpected literal in traces definition"),
-        })
-        .collect()
+    v.iter().map(to_bool).collect()
 }
 
 impl ParsedTrace {
     pub fn traces_vec_from_atomic_props(&self, atomic_propositions: &[String]) -> Option<Trace> {
-        let char_seqs: Option<Box<[CharSeq]>> = atomic_propositions
-            .iter()
-            .map(|s| self.atomic_propositions.get(s).map(vec_to_cs))
-            .collect();
+        let char_seqs: Option<Box<[CharSeq]>> = match self {
+            ParsedTrace::Finite(map) => atomic_propositions
+                .iter()
+                .map(|s| map.get(s).map(vec_to_cs))
+                .collect(),
+            ParsedTrace::Lasso { prefix, cycle } => atomic_propositions
+                .iter()
+                .map(|s| {
+                    let (p, c) = (prefix.get(s)?, cycle.get(s)?);
+                    assert!(!c.is_empty(), "Empty cycle in lasso trace");
+                    Some(CharSeq::from_lasso(p.iter().map(to_bool), c.iter().map(to_bool)))
+                })
+                .collect(),
+        };
+        let char_seqs = char_seqs?;
+        // All atomic propositions must have the same lengths on a given trace.
+        let lens: Vec<_> = char_seqs.iter().map(|cs| (cs.len(), cs.is_lasso())).collect();
+        assert!(
+            lens.windows(2).all(|w| w[0] == w[1]),
+            "Atomic propositions have different lengths in a trace"
+        );
         Some(Trace {
-            atomic_propositions: char_seqs?,
+            atomic_propositions: char_seqs,
         })
     }
 }
@@ -152,7 +191,7 @@ mod test {
         let v = vec![1, 0, 1];
         let cs = vec_to_cs(&v);
         assert_eq!(cs.len(), 3);
-        assert_eq!(cs.values, 0b101);
+        assert_eq!(cs, CharSeq::from_lasso([true, false, true], []));
     }
 
     #[test]
@@ -197,5 +236,32 @@ mod test {
     "trace_type": "finite"
 }"#;
         let _res = parse_traces(buf);
+    }
+
+    #[test]
+    fn parsing_lasso() {
+        // Positive: a0 = 0 (1)^w, so G F a0 holds. Negative: a0 = 1 (0)^w.
+        let buf = r#"
+{
+    "positive_traces": [
+        {"prefix": {"a0": [0], "a1": [1]}, "cycle": {"a0": [1], "a1": [0]}}
+    ],
+    "negative_traces": [
+        {"prefix": {"a0": [1], "a1": [1]}, "cycle": {"a0": [0], "a1": [0]}}
+    ],
+    "atomic_propositions": ["a0", "a1"],
+    "number_positive_traces": 1,
+    "number_negative_traces": 1,
+    "max_length_traces": 2,
+    "trace_type": "infinite"
+}"#;
+        let inst = parse_traces(buf);
+        assert_eq!(inst.traces.len(), 2);
+        assert!(inst.traces[0].atomic_propositions[0].is_lasso());
+        assert!(!inst.operators.unary.contains(&LtlUnaryOp::StrongNext));
+        let a0 = inst.traces[0].atomic_propositions[0];
+        assert!(a0.finally().globally().accepts());
+        let a0 = inst.traces[1].atomic_propositions[0];
+        assert!(!a0.finally().globally().accepts());
     }
 }
