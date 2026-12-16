@@ -2,15 +2,16 @@
 //! and related operators.
 //!
 //! A characteristic sequence is stored as a *lasso*: a prefix (stem) followed
-//! by a cycle that is repeated forever.
+//! by a cycle that is repeated forever. Bit `i` of `values` is the value at
+//! position `i`, for positions `0..prefix_len` (prefix) followed by positions
+//! `prefix_len..prefix_len + cycle_len` (one copy of the cycle), with
+//! `prefix_len + cycle_len <= 64`.
 //!
 //! - If `cycle_len > 0`, the trace is an infinite, ultimately periodic trace
 //!   `prefix · cycle^ω`, and operators follow the semantics of LTL.
 //! - If `cycle_len == 0`, the trace is the finite trace `prefix`, and operators
-//!   follow the semantics of LTLf. Indeed, an empty cycle contributes only
-//!   `false` bits, so the lasso computations below specialize exactly to the
-//!   finite-trace computations (with strong next), and weak next is handled
-//!   separately.
+//!   follow the semantics of LTLf. The memory layout and the computations are
+//!   then the same as for purely finite traces.
 use std::{
     fmt::{Debug, Display},
     ops::{BitAnd, BitOr, BitXor, Not},
@@ -19,8 +20,7 @@ use std::{
 /// Characteristic sequence of an LTL formula on a (finite or lasso) trace.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CharSeq {
-    prefix: u64,
-    cycle: u64,
+    values: u64,
     prefix_len: u8,
     cycle_len: u8,
 }
@@ -31,9 +31,21 @@ fn restrict_to_first_k_bits(x: u64, k: u8) -> u64 {
     if k < 64 { x & ((1u64 << k) - 1) } else { x }
 }
 
+/// Finite-trace Until on 64-bit vectors (bit i is position i).
 #[inline]
-fn all_true_u64(k: u8) -> u64 {
-    if k < 64 { (1u64 << k) - 1 } else { !0 }
+fn until_u64(mut x: u64, mut y: u64) -> u64 {
+    y |= x & (y >> 1);
+    x &= x >> 1;
+    y |= x & (y >> 2);
+    x &= x >> 2;
+    y |= x & (y >> 4);
+    x &= x >> 4;
+    y |= x & (y >> 8);
+    x &= x >> 8;
+    y |= x & (y >> 16);
+    x &= x >> 16;
+    y |= x & (y >> 32);
+    y
 }
 
 /// Finite-trace Until on bit vectors of length < 128 (bit i is position i).
@@ -57,15 +69,29 @@ fn until_u128(mut x: u128, mut y: u128) -> u128 {
 
 impl CharSeq {
     #[inline]
+    fn total_len(&self) -> u8 {
+        self.prefix_len + self.cycle_len
+    }
+
+    #[inline]
+    fn with_values(self, values: u64) -> Self {
+        CharSeq {
+            values: restrict_to_first_k_bits(values, self.total_len()),
+            ..self
+        }
+    }
+
+    /// Values on the cycle (only meaningful when `cycle_len > 0`, so that `prefix_len < 64`).
+    #[inline]
+    fn cycle_bits(&self) -> u64 {
+        self.values >> self.prefix_len
+    }
+
+    #[inline]
     fn map2(self, rhs: Self, f: impl Fn(u64, u64) -> u64) -> Self {
         debug_assert_eq!(self.prefix_len, rhs.prefix_len);
         debug_assert_eq!(self.cycle_len, rhs.cycle_len);
-        CharSeq {
-            prefix: restrict_to_first_k_bits(f(self.prefix, rhs.prefix), self.prefix_len),
-            cycle: restrict_to_first_k_bits(f(self.cycle, rhs.cycle), self.cycle_len),
-            prefix_len: self.prefix_len,
-            cycle_len: self.cycle_len,
-        }
+        self.with_values(f(self.values, rhs.values))
     }
 }
 
@@ -73,11 +99,7 @@ impl Not for CharSeq {
     type Output = Self;
 
     fn not(self) -> Self::Output {
-        CharSeq {
-            prefix: restrict_to_first_k_bits(!self.prefix, self.prefix_len),
-            cycle: restrict_to_first_k_bits(!self.cycle, self.cycle_len),
-            ..self
-        }
+        self.with_values(!self.values)
     }
 }
 
@@ -85,7 +107,12 @@ impl BitOr for CharSeq {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self::Output {
-        self.map2(rhs, |x, y| x | y)
+        debug_assert_eq!(self.prefix_len, rhs.prefix_len);
+        debug_assert_eq!(self.cycle_len, rhs.cycle_len);
+        CharSeq {
+            values: self.values | rhs.values,
+            ..self
+        }
     }
 }
 
@@ -93,7 +120,12 @@ impl BitAnd for CharSeq {
     type Output = Self;
 
     fn bitand(self, rhs: Self) -> Self::Output {
-        self.map2(rhs, |x, y| x & y)
+        debug_assert_eq!(self.prefix_len, rhs.prefix_len);
+        debug_assert_eq!(self.cycle_len, rhs.cycle_len);
+        CharSeq {
+            values: self.values & rhs.values,
+            ..self
+        }
     }
 }
 
@@ -101,14 +133,19 @@ impl BitXor for CharSeq {
     type Output = Self;
 
     fn bitxor(self, rhs: Self) -> Self::Output {
-        self.map2(rhs, |x, y| x ^ y)
+        debug_assert_eq!(self.prefix_len, rhs.prefix_len);
+        debug_assert_eq!(self.cycle_len, rhs.cycle_len);
+        CharSeq {
+            values: self.values ^ rhs.values,
+            ..self
+        }
     }
 }
 
 impl CharSeq {
     /// Number of represented positions (prefix and one copy of the cycle).
     pub fn len(&self) -> usize {
-        self.prefix_len as usize + self.cycle_len as usize
+        self.total_len() as usize
     }
 
     /// Whether the underlying trace is infinite (lasso-shaped).
@@ -120,11 +157,7 @@ impl CharSeq {
     /// i.e. it is true starting from the first position.
     #[inline]
     pub(crate) fn accepts(&self) -> bool {
-        if self.prefix_len > 0 {
-            (self.prefix & 1) == 1
-        } else {
-            (self.cycle & 1) == 1
-        }
+        (self.values & 1) == 1
     }
 
     /// Boolean implication operator (->)
@@ -139,41 +172,32 @@ impl CharSeq {
         self.map2(rhs, |x, y| !(x ^ y))
     }
 
-    /// Next operator, shifting the lasso by one position.
-    /// On a finite trace (empty cycle), this is the strong next.
-    #[inline]
-    fn next(mut self) -> Self {
-        let out_bit = self.cycle & 1;
-        if self.prefix_len > 0 {
-            self.prefix >>= 1;
-            self.prefix |= out_bit << (self.prefix_len - 1);
-        }
-        if self.cycle_len > 0 {
-            self.cycle >>= 1;
-            self.cycle |= out_bit << (self.cycle_len - 1);
-        }
-        self
-    }
-
     /// LTL (strong) Next operator (X[!]).
     /// On infinite traces, strong and weak next coincide.
     #[inline]
-    pub(crate) fn strong_next(self) -> Self {
-        self.next()
+    pub(crate) fn strong_next(mut self) -> Self {
+        if self.cycle_len == 0 {
+            self.values >>= 1;
+        } else {
+            // The successor of the last position is the first cycle position.
+            let out_bit = self.cycle_bits() & 1;
+            self.values = (self.values >> 1) | (out_bit << (self.total_len() - 1));
+        }
+        self
     }
 
     /// LTL (weak) Next operator (X).
     /// On infinite traces, strong and weak next coincide.
     #[inline]
-    pub(crate) fn weak_next(self) -> Self {
+    pub(crate) fn weak_next(mut self) -> Self {
         if self.cycle_len == 0 {
-            let mut s = self.next();
-            if s.prefix_len > 0 {
-                s.prefix |= 1u64 << (s.prefix_len - 1);
+            self.values >>= 1;
+            if self.prefix_len > 0 {
+                self.values |= 1u64 << (self.prefix_len - 1);
             }
-            s
+            self
         } else {
-            self.next()
+            self.strong_next()
         }
     }
 
@@ -186,22 +210,19 @@ impl CharSeq {
     /// LTL Finally operator (F)
     #[inline]
     pub(crate) fn finally(self) -> Self {
-        if self.cycle != 0 {
+        if self.cycle_len > 0 && self.cycle_bits() != 0 {
             // Some position of the cycle holds, and it is reachable from everywhere.
-            CharSeq {
-                prefix: all_true_u64(self.prefix_len),
-                cycle: all_true_u64(self.cycle_len),
-                ..self
-            }
+            self.with_values(!0)
         } else {
-            let mut x = self.prefix;
+            // Positions of the cycle (if any) are all false: suffix-or on the prefix.
+            let mut x = self.values;
             x |= x >> 1;
             x |= x >> 2;
             x |= x >> 4;
             x |= x >> 8;
             x |= x >> 16;
             x |= x >> 32;
-            CharSeq { prefix: x, ..self }
+            CharSeq { values: x, ..self }
         }
     }
 
@@ -210,22 +231,25 @@ impl CharSeq {
     pub(crate) fn until(self, rhs: Self) -> Self {
         debug_assert_eq!(self.prefix_len, rhs.prefix_len);
         debug_assert_eq!(self.cycle_len, rhs.cycle_len);
+        if self.cycle_len == 0 {
+            return CharSeq {
+                values: until_u64(self.values, rhs.values),
+                ..self
+            };
+        }
         let (pl, cl) = (self.prefix_len, self.cycle_len);
         // Cycle: unroll the cycle twice and compute the finite Until on it.
         // A witness can always be found within two copies of the cycle.
-        let c1 = self.cycle as u128 | (self.cycle as u128) << cl;
-        let c2 = rhs.cycle as u128 | (rhs.cycle as u128) << cl;
-        let cycle = restrict_to_first_k_bits(until_u128(c1, c2) as u64, cl);
+        let (c1, c2) = (self.cycle_bits() as u128, rhs.cycle_bits() as u128);
+        let cycle = restrict_to_first_k_bits(until_u128(c1 | c1 << cl, c2 | c2 << cl) as u64, cl);
         // Prefix: append the value at the first cycle position, then compute the finite Until.
-        let exit_bit = cycle & 1;
-        let p1 = self.prefix as u128;
-        let p2 = rhs.prefix as u128 | (exit_bit as u128) << pl;
+        let exit_bit = (cycle & 1) as u128;
+        let p1 = restrict_to_first_k_bits(self.values, pl) as u128;
+        let p2 = restrict_to_first_k_bits(rhs.values, pl) as u128 | exit_bit << pl;
         let prefix = restrict_to_first_k_bits(until_u128(p1, p2) as u64, pl);
         CharSeq {
-            prefix,
-            cycle,
-            prefix_len: pl,
-            cycle_len: cl,
+            values: prefix | cycle << pl,
+            ..self
         }
     }
 
@@ -241,11 +265,30 @@ impl CharSeq {
         prefix: impl IntoIterator<Item = bool>,
         cycle: impl IntoIterator<Item = bool>,
     ) -> Self {
-        let (prefix, prefix_len) = u64_and_len_from_iter(prefix);
-        let (cycle, cycle_len) = u64_and_len_from_iter(cycle);
+        let mut values: u64 = 0;
+        let mut prefix_len: u8 = 0;
+        let mut cycle_len: u8 = 0;
+        let mut i = 0;
+        for (is_cycle, b) in prefix
+            .into_iter()
+            .map(|b| (false, b))
+            .chain(cycle.into_iter().map(|b| (true, b)))
+        {
+            if i >= 64 {
+                panic!("Trace is too long! (max len 64, prefix and cycle included)");
+            }
+            if b {
+                values |= 1 << i;
+            }
+            if is_cycle {
+                cycle_len += 1;
+            } else {
+                prefix_len += 1;
+            }
+            i += 1;
+        }
         CharSeq {
-            prefix,
-            cycle,
+            values,
             prefix_len,
             cycle_len,
         }
@@ -260,33 +303,17 @@ impl Debug for CharSeq {
 
 impl Display for CharSeq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for i in 0..self.prefix_len {
-            write!(f, "{}", (self.prefix >> i) & 1)?;
+        for i in 0..self.total_len() {
+            if self.cycle_len > 0 && i == self.prefix_len {
+                write!(f, "(")?;
+            }
+            write!(f, "{}", (self.values >> i) & 1)?;
         }
         if self.cycle_len > 0 {
-            write!(f, "(")?;
-            for i in 0..self.cycle_len {
-                write!(f, "{}", (self.cycle >> i) & 1)?;
-            }
             write!(f, ")^w")?;
         }
         Ok(())
     }
-}
-
-fn u64_and_len_from_iter(iter: impl IntoIterator<Item = bool>) -> (u64, u8) {
-    let mut x: u64 = 0;
-    let mut len: u8 = 0;
-    iter.into_iter().enumerate().for_each(|(i, b)| {
-        if i >= 64 {
-            panic!("Trace is too long! (max len 64)");
-        }
-        if b {
-            x |= 1 << i;
-        }
-        len += 1;
-    });
-    (x, len)
 }
 
 /// Builds the characteristic sequence of a finite trace.
@@ -334,20 +361,20 @@ mod tests {
 
     fn random_seq_with_len(prefix_len: u8, cycle_len: u8, rng: &mut impl Rng) -> CharSeq {
         CharSeq {
-            prefix: restrict_to_first_k_bits(rng.random(), prefix_len),
-            cycle: restrict_to_first_k_bits(rng.random(), cycle_len),
+            values: restrict_to_first_k_bits(rng.random(), prefix_len + cycle_len),
             prefix_len,
             cycle_len,
         }
     }
 
     /// Random lengths: finite traces (empty cycle) one third of the time,
-    /// lassos otherwise. Lengths go up to 64, so 64-bit edge cases are covered.
+    /// lassos otherwise. Total lengths go up to 64, so 64-bit edge cases are covered.
     fn random_lengths(rng: &mut impl Rng) -> (u8, u8) {
         if rng.random_range(0..3) == 0 {
             (rng.random_range(1..=64), 0)
         } else {
-            (rng.random_range(0..=64), rng.random_range(1..=64))
+            let cl = rng.random_range(1..=64);
+            (rng.random_range(0..=64 - cl), cl)
         }
     }
 
@@ -367,11 +394,7 @@ mod tests {
     }
 
     fn all_true(x: &CharSeq) -> CharSeq {
-        CharSeq {
-            prefix: all_true_u64(x.prefix_len),
-            cycle: all_true_u64(x.cycle_len),
-            ..*x
-        }
+        x.with_values(!0)
     }
 
     // ---------- Reference semantics ----------
@@ -380,10 +403,7 @@ mod tests {
     // the first cycle position p (lasso), or there is no successor (finite).
 
     fn bits(x: &CharSeq) -> Vec<bool> {
-        (0..x.prefix_len)
-            .map(|i| (x.prefix >> i) & 1 == 1)
-            .chain((0..x.cycle_len).map(|i| (x.cycle >> i) & 1 == 1))
-            .collect()
+        (0..x.total_len()).map(|i| (x.values >> i) & 1 == 1).collect()
     }
 
     fn succ(x: &CharSeq, i: usize) -> Option<usize> {
@@ -454,8 +474,7 @@ mod tests {
     fn phi_and_not_phi_is_zero() {
         for _ in 0..100 {
             let x = random_seq();
-            assert_eq!((x & !x).prefix, 0);
-            assert_eq!((x & !x).cycle, 0);
+            assert_eq!((x & !x).values, 0);
         }
     }
 
@@ -609,7 +628,8 @@ mod tests {
     fn lasso_strong_and_weak_next_coincide() {
         let mut rng = rng();
         for _ in 0..100 {
-            let x = random_seq_with_len(rng.random_range(0..=64), rng.random_range(1..=64), &mut rng);
+            let cl = rng.random_range(1..=64);
+            let x = random_seq_with_len(rng.random_range(0..=64 - cl), cl, &mut rng);
             assert_eq!(X(x), X_s(x));
         }
     }
